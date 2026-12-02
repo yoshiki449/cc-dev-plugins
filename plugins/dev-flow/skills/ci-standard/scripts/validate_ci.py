@@ -7,7 +7,7 @@
 
 ルール（根拠は references/rationale.md）:
   R0 標準の印（`# ci-standard: vN`）がある                       （警告のみ）
-  R1 docs 系だけの変更で起動しない。コードの変更は取りこぼさない
+  R1 push トリガーがあるとき、docs 系だけの変更で起動しない。コードの変更は取りこぼさない
   R2 concurrency は PR ごと・commit ごとの group で、キャンセルは PR のみ
   R3 e2e job は schedule / workflow_dispatch のときだけ走る          （例外で免除）
   R4 schedule は週 1 回の cron が 1 本                              （例外で免除）
@@ -16,8 +16,11 @@
   R7 e2e の前段 job に `if` を付けない（PR・push の品質ゲート）     （例外で免除）
   R8 e2e job があり、前段 job に依存する                            （例外で免除）
   R9 例外を宣言するなら理由を書く
+  R10 ci-stage（`# ci-stage: pre-release | released`。無ければ pre-release）とトリガーが一致する
+      pre-release は schedule / workflow_dispatch だけ。released はそれに main への push を足す。
+      pull_request トリガーはどちらでも持たない                      （例外で免除）
 
-例外: ワークフロー冒頭に `# ci-standard-exception: <理由>` を書くと R3〜R5・R7・R8 を免除する。
+例外: ワークフロー冒頭に `# ci-standard-exception: <理由>` を書くと R3〜R5・R7・R8・R10 を免除する。
 """
 from __future__ import annotations
 
@@ -31,7 +34,7 @@ except ImportError:  # pragma: no cover - 環境依存
     print("PyYAML が必要です: pip install pyyaml", file=sys.stderr)
     raise SystemExit(2)
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 ROOT = Path(__file__).resolve().parent.parent
 CANONICAL_NOTIFY = ROOT / "templates" / "notify-e2e.sh"
 
@@ -53,7 +56,8 @@ CODE_PATHS = [
     "Dockerfile",
     ".github/workflows/ci.yml",
 ]
-EXCEPTION_WAIVES = {"R3", "R4", "R5", "R7", "R8"}
+EXCEPTION_WAIVES = {"R3", "R4", "R5", "R7", "R8", "R10"}
+STAGES = {"pre-release", "released"}
 E2E_EVENTS = {"schedule", "workflow_dispatch"}
 NOTIFY_JOB = "notify-e2e"
 E2E_JOB = "e2e"
@@ -123,7 +127,11 @@ def dedent(text: str) -> str:
 
 def check_docs_skip(report: Report, triggers: dict) -> None:
     problems = []
-    for event in ("pull_request", "push"):
+    present = [e for e in ("pull_request", "push") if e in triggers]
+    if not present:
+        report.ok("R1", "push・PR では起動しない（週次・手動のみ）")
+        return
+    for event in present:
         cfg = triggers.get(event)
         ignore = (cfg or {}).get("paths-ignore") if isinstance(cfg, dict) else None
         if not ignore:
@@ -142,6 +150,28 @@ def check_docs_skip(report: Report, triggers: dict) -> None:
         report.ng("R1", "; ".join(problems))
     else:
         report.ok("R1", "docs 系だけの変更では起動せず、コードの変更は取りこぼさない")
+
+
+def check_stage(report: Report, raw: str, triggers: dict) -> None:
+    m = re.search(r"^#\s*ci-stage:[ \t]*(\S*)", raw, re.M)
+    stage = m.group(1) if m else "pre-release"
+    if stage not in STAGES:
+        report.ng("R10", f"ci-stage が不正（{stage!r}。pre-release か released）")
+        return
+    problems = []
+    if "pull_request" in triggers:
+        problems.append("pull_request トリガーがある（標準は PR では走らせない）")
+    push = triggers.get("push")
+    if stage == "pre-release" and "push" in triggers:
+        problems.append("pre-release なのに push トリガーがある（リリース後に ci-stage: released へ切り替える）")
+    if stage == "released":
+        branches = push.get("branches") if isinstance(push, dict) else None
+        if not isinstance(branches, list) or not branches:
+            problems.append("released なのに main への push トリガー（push.branches）が無い")
+    if problems:
+        report.ng("R10", f"ci-stage={stage}: " + "; ".join(problems))
+    else:
+        report.ok("R10", f"ci-stage={stage} とトリガーが一致している")
 
 
 def check_concurrency(report: Report, wf: dict) -> None:
@@ -251,9 +281,9 @@ def check_gate_jobs(report: Report, jobs: dict) -> None:
         return
     gated = [n for n in (e2e.get("needs") or []) if isinstance(jobs.get(n), dict) and "if" in jobs[n]]
     if gated:
-        report.ng("R7", f"前段 job に if が付いている（PR・push で毎回走らなくなる）: {', '.join(gated)}")
+        report.ng("R7", f"前段 job に if が付いている（run のたびに走らなくなる）: {', '.join(gated)}")
     else:
-        report.ok("R7", "前段 job は PR・push で毎回走る")
+        report.ok("R7", "前段 job は起動した run で毎回走る")
 
 
 def check_e2e_job(report: Report, jobs: dict) -> None:
@@ -291,6 +321,7 @@ def validate(raw: str) -> Report:
     jobs = wf["jobs"]
 
     check_docs_skip(report, triggers)
+    check_stage(report, raw, triggers)
     check_concurrency(report, wf)
     check_e2e_trigger(report, jobs)
     check_schedule(report, triggers)

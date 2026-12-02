@@ -1,41 +1,39 @@
 name: CI
 
-# ci-standard: v1
+# ci-standard: v2
+# ci-stage: pre-release
 #
 # 標準構成（dev-flow の ci-standard スキル。根拠は references/rationale.md）。
-#   - PR・push は lint / unit のみ。E2E は週 1 回の定期実行と手動実行でだけ走らせる。
-#     E2E で見つかる不具合は最大 1 週間遅れる。UI・認証・DB スキーマを変える PR は、
-#     マージ前に Actions タブの Run workflow（対象ブランチを選択）で E2E を実行すること。
-#   - E2E の結果は notify-e2e job が Google Chat に通知する。Webhook URL は key / token を
-#     含むためコードに書かず、Secret GOOGLE_CHAT_WEBHOOK_URL から読む。
-#   - docs 系のみの変更は起動しない。ブランチ保護で required status checks を設定している
+#   - テストは push 前にローカルで毎回回す（git の pre-push フック。templates/pre-push.sh）。
+#     Actions はその取りこぼしを拾う保険で、既定は週 1 回の定期実行（schedule）と手動実行だけ。
+#   - ci-stage でリリース前後を切り替える。
+#       pre-release（既定・この行が無いときも同じ）: schedule / workflow_dispatch だけ。
+#       released   : 上の 2 つに加えて main への push でも lint / unit を走らせる。
+#     リリースしたら ci-stage を released に書き換え、下の push ブロックのコメントを外す。
+#   - E2E は release の前後を問わず週次・手動だけ。結果は notify-e2e job が Google Chat に通知する。
+#     Webhook URL は key / token を含むためコードに書かず、Secret GOOGLE_CHAT_WEBHOOK_URL から読む。
+#   - 不具合検知は最大 1 週間遅れうる。UI・認証・DB スキーマを変える変更は、マージ前に
+#     Actions タブの Run workflow（対象ブランチを選択）で実行すること。
+#   - docs 系のみの変更は push では起動しない。ブランチ保護で required status checks を設定している
 #     場合、スキップされた check は pending のままになりマージできない（その場合は
 #     paths-ignore をやめ、変更検知 job + 集約 job 方式に切り替える）。
 #
 # 本番影響が大きいリポジトリは、この標準を外す例外にできる。その場合は次の行を追加する:
-#   # ci-standard-exception: <例外にする理由>
-#
-# TODO(ci-standard): デフォルトブランチが main でなければ branches を直す。
+#   # ci-standard-exception: <理由>
 on:
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - ".agent/**"
-      - ".claude/**"
-  push:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - ".agent/**"
-      - ".claude/**"
   schedule:
     # 毎週月曜 09:17 JST（cron は UTC）。正時を避けて起動の遅延を抑える。
     # schedule はデフォルトブランチの ci.yml だけが対象。
     - cron: "17 0 * * 1"
   workflow_dispatch:
+  # ci-stage: released にしたら、次の push ブロックのコメントを外す（TODO(ci-standard): ブランチ名）。
+  # push:
+  #   branches: [main]
+  #   paths-ignore:
+  #     - "**/*.md"
+  #     - "docs/**"
+  #     - ".agent/**"
+  #     - ".claude/**"
 
 concurrency:
   # PR は PR ごと、それ以外は commit ごとの group にする。ref 単位の group だと

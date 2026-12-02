@@ -51,13 +51,38 @@ describe('validate_ci.py: 標準のテンプレート', () => {
   });
 });
 
+// リリース後（ci-stage: released。main への push を有効にした形）。
+const PUSH_COMMENTED = `  # push:
+  #   branches: [main]
+  #   paths-ignore:
+  #     - "**/*.md"
+  #     - "docs/**"
+  #     - ".agent/**"
+  #     - ".claude/**"
+`;
+const PUSH_ACTIVE = `  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".agent/**"
+      - ".claude/**"
+`;
+const toReleased = (t) => replaceNth(replaceNth(t, '# ci-stage: pre-release\n', '# ci-stage: released\n'), PUSH_COMMENTED, PUSH_ACTIVE);
+const RELEASED = toReleased(TEMPLATE);
+
 // 標準から外した設定は、該当するルール ID 付きで不適合になる。
 const DOCS_LINE = '      - ".claude/**"\n';
 const MUTATIONS = [
-  ['R1', 'PR の paths-ignore から .claude/** を外す', (t) => replaceNth(t, DOCS_LINE, '', 0)],
-  ['R1', 'push の paths-ignore から .claude/** を外す', (t) => replaceNth(t, DOCS_LINE, '', 1)],
-  ['R1', 'push の paths-ignore から **/*.md を外す', (t) => replaceNth(t, '      - "**/*.md"\n', '', 1)],
-  ['R1', 'コードのパス（src/**）まで ignore する', (t) => replaceNth(t, DOCS_LINE, `${DOCS_LINE}      - "src/**"\n`, 0)],
+  ['R1', 'released: push の paths-ignore から .claude/** を外す', (t) => replaceNth(toReleased(t), DOCS_LINE, '', 0)],
+  ['R1', 'released: push の paths-ignore から **/*.md を外す', (t) => replaceNth(toReleased(t), '      - "**/*.md"\n', '', 0)],
+  ['R1', 'released: コードのパス（src/**）まで ignore する', (t) => replaceNth(toReleased(t), DOCS_LINE, `${DOCS_LINE}      - "src/**"\n`, 0)],
+  ['R10', 'pre-release なのに push トリガーを有効にする', (t) => replaceNth(t, PUSH_COMMENTED, PUSH_ACTIVE)],
+  ['R10', 'released なのに push トリガーが無い', (t) => replaceNth(t, '# ci-stage: pre-release\n', '# ci-stage: released\n')],
+  ['R10', 'released で push の branches が無い', (t) => replaceNth(toReleased(t), '    branches: [main]\n', '')],
+  ['R10', 'pull_request トリガーを足す', (t) => replaceNth(t, '  workflow_dispatch:\n', '  workflow_dispatch:\n  pull_request:\n    branches: [main]\n')],
+  ['R10', 'released で pull_request も足す', (t) => replaceNth(toReleased(t), '  workflow_dispatch:\n', '  workflow_dispatch:\n  pull_request:\n    branches: [main]\n')],
+  ['R10', 'ci-stage が不正な値', (t) => replaceNth(t, '# ci-stage: pre-release\n', '# ci-stage: prod\n')],
   ['R2', 'cancel-in-progress を常時 true にする', (t) => replaceNth(t, "cancel-in-progress: ${{ github.event_name == 'pull_request' }}", 'cancel-in-progress: true')],
   ['R2', 'group を ref 単位に戻す', (t) => replaceNth(t, 'group: ci-${{ github.event.pull_request.number || github.sha }}', 'group: ci-${{ github.ref }}')],
   ['R3', 'e2e の if を削除する', (t) => replaceNth(t, "    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'\n    needs: [lint, unit-test]\n", '    needs: [lint, unit-test]\n')],
@@ -95,16 +120,104 @@ describe('validate_ci.py: 標準から外した設定は不適合になる', () 
   }
 });
 
+describe('validate_ci.py: リリース前後', () => {
+  test('released（main への push を有効）は適合する', () => {
+    const r = validate(RELEASED);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /\[OK\]\s+R10 ci-stage=released/);
+  });
+
+  test('ci-stage の行が無ければ pre-release 扱い（push が無ければ適合、あれば不適合）', () => {
+    const noMarker = replaceNth(TEMPLATE, '# ci-stage: pre-release\n', '');
+    assert.equal(validate(noMarker).status, 0);
+    const withPush = replaceNth(noMarker, PUSH_COMMENTED, PUSH_ACTIVE);
+    const r = validate(withPush);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /\[NG\]\s+R10\b/);
+  });
+
+  test('例外を宣言すると PR トリガー（R10）を免除する', () => {
+    const pr = replaceNth(TEMPLATE, '  workflow_dispatch:\n', '  workflow_dispatch:\n  pull_request:\n    branches: [main]\n    paths-ignore:\n      - "**/*.md"\n      - "docs/**"\n      - ".agent/**"\n      - ".claude/**"\n');
+    const r = validate(replaceNth(pr, '# ci-standard: v2\n', '# ci-standard: v2\n# ci-standard-exception: 本番へ自動デプロイされるため PR でも走らせる\n'));
+    assert.equal(r.status, 0, r.out);
+  });
+
+  test('標準のテンプレートの push ブロック（コメント）を外した形が released と一致する', () => {
+    assert.ok(TEMPLATE.includes(PUSH_COMMENTED), 'テンプレートの push ブロックが想定の形から変わった');
+  });
+});
+
+describe('pre-push.sh: push 前にテストをローカルで回す', () => {
+  const HOOK = join(SKILL_DIR, 'templates/pre-push.sh');
+  const ZERO = '0'.repeat(40);
+  const SHA = 'a'.repeat(40);
+
+  function repo(files) {
+    const dir = mkdtempSync(join(tmpdir(), 'prepush-'));
+    spawnSync('git', ['init', '-q', dir]);
+    for (const [name, body] of Object.entries(files)) {
+      writeFileSync(join(dir, name), body, { mode: 0o755 });
+    }
+    return dir;
+  }
+  function run(dir, { env = {}, stdin = `refs/heads/x ${SHA} refs/heads/x ${ZERO}\n` } = {}) {
+    const e = { ...process.env, ...env };
+    delete e.PREPUSH_CMD; delete e.SKIP_PREPUSH;
+    return spawnSync('bash', [HOOK], { cwd: dir, input: stdin, encoding: 'utf8', env: { ...e, ...env } });
+  }
+
+  test('テストが失敗すると push を止める（終了コード 1）', () => {
+    const dir = repo({ 'package.json': '{"scripts":{"test":"exit 1"}}' });
+    const r = run(dir, { env: { PREPUSH_CMD: 'exit 3' } });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /push を止めました/);
+  });
+
+  test('テストが通れば push を通す', () => {
+    const dir = repo({});
+    const r = run(dir, { env: { PREPUSH_CMD: 'true' } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /テストを実行します/);
+  });
+
+  test('scripts/prepush-test.sh を実行する（失敗したら止める）', () => {
+    const dir = repo({});
+    spawnSync('mkdir', ['-p', join(dir, 'scripts')]);
+    writeFileSync(join(dir, 'scripts/prepush-test.sh'), '#!/bin/sh\nexit 7\n', { mode: 0o755 });
+    assert.equal(run(dir).status, 1);
+  });
+
+  test('テストコマンドが見つからないときは警告つきで通す（黙って通さない）', () => {
+    const dir = repo({});
+    const r = run(dir);
+    assert.equal(r.status, 0);
+    assert.match(r.stderr, /警告.*検査せずに通します/);
+  });
+
+  test('SKIP_PREPUSH=1 は飛ばしたことを出力して通す', () => {
+    const dir = repo({});
+    const r = run(dir, { env: { PREPUSH_CMD: 'exit 1', SKIP_PREPUSH: '1' } });
+    assert.equal(r.status, 0);
+    assert.match(r.stderr, /飛ばして/);
+  });
+
+  test('ブランチ削除だけの push は検査しない', () => {
+    const dir = repo({});
+    const r = run(dir, { env: { PREPUSH_CMD: 'exit 1' }, stdin: `(delete) ${ZERO} refs/heads/x ${SHA}\n` });
+    assert.equal(r.status, 0);
+  });
+});
+
 describe('validate_ci.py: 印と例外', () => {
-  test('印（# ci-standard: v1）が無いと警告するが、ルール違反が無ければ適合', () => {
-    const r = validate(replaceNth(TEMPLATE, '# ci-standard: v1\n', ''));
+  test('印（# ci-standard: v2）が無いと警告するが、ルール違反が無ければ適合', () => {
+    const r = validate(replaceNth(TEMPLATE, '# ci-standard: v2\n', ''));
     assert.equal(r.status, 0, r.out);
     assert.match(r.out, /\[警告\]\s+R0\b/);
   });
 
   test('例外を宣言すると E2E 関連（R3〜R5, R7, R8）を免除する', () => {
     const noE2e = replaceNth(TEMPLATE, "    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'\n    needs: [lint, unit-test]\n", '    needs: [lint, unit-test]\n');
-    const withException = replaceNth(noE2e, '# ci-standard: v1\n', '# ci-standard: v1\n# ci-standard-exception: 本番へ自動デプロイされるため PR でも E2E を必須にする\n');
+    const withException = replaceNth(noE2e, '# ci-standard: v2\n', '# ci-standard: v2\n# ci-standard-exception: 本番へ自動デプロイされるため PR でも E2E を必須にする\n');
     const r = validate(withException);
     assert.equal(r.status, 0, r.out);
     assert.match(r.out, /例外/);
@@ -112,13 +225,13 @@ describe('validate_ci.py: 印と例外', () => {
 
   test('例外でも R1（docs スキップ）・R2・R6 は免除されない', () => {
     const broken = replaceNth(TEMPLATE, 'timeout-minutes: 20', 'timeout-minutes: 360');
-    const r = validate(replaceNth(broken, '# ci-standard: v1\n', '# ci-standard: v1\n# ci-standard-exception: 理由あり\n'));
+    const r = validate(replaceNth(broken, '# ci-standard: v2\n', '# ci-standard: v2\n# ci-standard-exception: 理由あり\n'));
     assert.equal(r.status, 1, r.out);
     assert.match(r.out, /\[NG\]\s+R6\b/);
   });
 
   test('R9: 例外の理由が空だと不適合', () => {
-    const r = validate(replaceNth(TEMPLATE, '# ci-standard: v1\n', '# ci-standard: v1\n# ci-standard-exception:\n'));
+    const r = validate(replaceNth(TEMPLATE, '# ci-standard: v2\n', '# ci-standard: v2\n# ci-standard-exception:\n'));
     assert.equal(r.status, 1, r.out);
     assert.match(r.out, /\[NG\]\s+R9\b/);
   });
